@@ -1,0 +1,130 @@
+name: Daymark planner-api
+on:
+  pull_request:
+    branches: [main]
+    paths: ['planner-api/**', '.github/workflows/planner-api-ci.yaml']
+  push:
+    branches: [main]
+    paths: ['planner-api/**', '.github/workflows/planner-api-ci.yaml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SERVICE: planner-api
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: daymark
+          POSTGRES_PASSWORD: ephemeral_ci_only
+          POSTGRES_DB: daymark_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U daymark -d daymark_test"
+          --health-interval 3s --health-timeout 3s --health-retries 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build Docker image
+        run: docker build --pull -t "daymark/$SERVICE:$GITHUB_SHA" "./$SERVICE"
+
+      - name: Run API tests against temporary PostgreSQL
+        run: |
+          docker run --rm --network host \
+            -e PGHOST=127.0.0.1 -e PGUSER=daymark -e PGDATABASE=daymark_test \
+            -e PGPASSWORD=ephemeral_ci_only \
+            -v "$GITHUB_WORKSPACE/planner-api/tests:/app/tests:ro" \
+            "daymark/$SERVICE:$GITHUB_SHA" python -m unittest discover -s tests -v
+
+      - name: Scan image for fixable HIGH and CRITICAL vulnerabilities
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: daymark/planner-api:${{ github.sha }}
+          format: table
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Save tested image
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: docker save -o service.tar "daymark/$SERVICE:$GITHUB_SHA"
+
+      - name: Hand off tested image
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@v4
+        with:
+          name: tested-planner-api-${{ github.sha }}
+          path: service.tar
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    environment: registry
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-planner-api-${{ github.sha }}
+
+      - name: Load image and verify registry settings
+        env:
+          SERVICE: planner-api
+          USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+        run: |
+          : "${USERNAME:?Set DOCKERHUB_USERNAME in registry}"
+          docker load -i service.tar
+          repo="docker.io/$USERNAME/daymark-$SERVICE"
+          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker tag "daymark/$SERVICE:$GITHUB_SHA" "$repo:$tag"
+          echo "REPO=$repo" >> "$GITHUB_ENV"
+          echo "IMAGE=$repo:$tag" >> "$GITHUB_ENV"
+
+      - name: Authenticate to Docker Hub
+        env:
+          USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          : "${TOKEN:?Set DOCKERHUB_TOKEN in registry}"
+          printf '%s' "$TOKEN" | docker login --username "$USERNAME" --password-stdin
+
+      - name: Push and record registry digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE" | tee push.log
+          digest=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' push.log | tail -1)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'Cannot confirm registry digest'; exit 1; }
+          docker buildx imagetools inspect "$REPO@$digest" > /dev/null
+          echo "$REPO@$digest" > image-ref.txt
+          {
+            echo '### Published image'
+            echo "Tag: \`$IMAGE\`"
+            echo
+            echo "Helm image reference: \`$REPO@$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save release reference
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-ref-planner-api-${{ github.run_attempt }}
+          path: image-ref.txt
+          retention-days: 30
+
+      - name: Clear registry login
+        if: always()
+        run: docker logout

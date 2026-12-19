@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Daymark · Daily planner</title>
+<link rel="stylesheet" href="style.css"><script src="app.js" defer></script>
+</head><body>
+<header><div class="brand"><b>✓</b>Daymark</div><span id="today"></span><button class="primary" id="new">+ New goal</button></header>
+<div id="error" role="alert" hidden></div>
+<main>
+<aside><h3>My goals</h3><nav id="goals"></nav></aside>
+<article id="empty" hidden>
+<div class="motif" aria-hidden="true">✓</div>
+<h1>What do you want to achieve?</h1>
+<p>Choose a goal for the next 1–30 days, then plan each day.</p>
+<button class="primary" id="first">Create your first goal</button>
+</article>
+<article id="plan" hidden>
+<div class="row"><h1 id="name"></h1><button id="remove" class="muted">Delete goal</button></div>
+<p id="range"></p>
+<section class="calendar">
+<div class="row"><strong id="summary"></strong><strong id="percent"></strong></div>
+<progress id="bar" value="0" max="100"></progress>
+<div id="days"></div>
+<small>✓ All tasks done　 • Tasks planned　 ○ No tasks yet</small>
+</section>
+<section>
+<div class="row"><h2 id="date"></h2><button id="jump">Today</button></div>
+<p id="count"></p>
+<ul id="tasks"></ul>
+<form id="add"><input id="title" required maxlength="300" placeholder="What will you work on?" aria-label="New task"><button class="primary">Add task</button></form>
+</section>
+</article>
+</main>
+<dialog id="modal"><form id="create">
+<div class="row"><h2>New goal</h2><button type="button" id="close" aria-label="Close">×</button></div>
+<label>Goal name<input id="goal" required maxlength="100" placeholder="e.g. Prepare for CKA" autofocus></label>
+<label>Start date<input id="start" required type="date"></label>
+<label>End date<input id="end" required type="date"></label>
+<p id="length"></p>
+<button class="primary">Create goal</button></form></dialog>
+</body></html>

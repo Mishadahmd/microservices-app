@@ -1,0 +1,121 @@
+name: Daymark frontend
+on:
+  pull_request:
+    branches: [main]
+    paths: ['frontend/**', '.github/workflows/frontend-ci.yaml']
+  push:
+    branches: [main]
+    paths: ['frontend/**', '.github/workflows/frontend-ci.yaml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SERVICE: frontend
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build Docker image
+        run: docker build --pull -t "daymark/$SERVICE:$GITHUB_SHA" "./$SERVICE"
+
+      - name: Check JavaScript and NGINX
+        run: |
+          node --check frontend/public/app.js
+          docker run --rm --add-host planner-api:127.0.0.1 "daymark/$SERVICE:$GITHUB_SHA" nginx -t
+
+      - name: Smoke test frontend
+        run: |
+          docker run -d --name web --add-host planner-api:127.0.0.1 -p 127.0.0.1:18090:8080 "daymark/$SERVICE:$GITHUB_SHA"
+          curl --retry 6 --retry-connrefused -fsS http://127.0.0.1:18090/health
+          curl -fsS http://127.0.0.1:18090/ | grep -q Daymark
+
+      - name: Scan image for fixable HIGH and CRITICAL vulnerabilities
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: daymark/frontend:${{ github.sha }}
+          format: table
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Save tested image
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: docker save -o service.tar "daymark/$SERVICE:$GITHUB_SHA"
+
+      - name: Hand off tested image
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: actions/upload-artifact@v4
+        with:
+          name: tested-frontend-${{ github.sha }}
+          path: service.tar
+          retention-days: 2
+          overwrite: true
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    environment: registry
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-frontend-${{ github.sha }}
+
+      - name: Load image and verify registry settings
+        env:
+          SERVICE: frontend
+          USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+        run: |
+          : "${USERNAME:?Set DOCKERHUB_USERNAME in registry}"
+          docker load -i service.tar
+          repo="docker.io/$USERNAME/daymark-$SERVICE"
+          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker tag "daymark/$SERVICE:$GITHUB_SHA" "$repo:$tag"
+          echo "REPO=$repo" >> "$GITHUB_ENV"
+          echo "IMAGE=$repo:$tag" >> "$GITHUB_ENV"
+
+      - name: Authenticate to Docker Hub
+        env:
+          USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          : "${TOKEN:?Set DOCKERHUB_TOKEN in registry}"
+          printf '%s' "$TOKEN" | docker login --username "$USERNAME" --password-stdin
+
+      - name: Push and record registry digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker push "$IMAGE" | tee push.log
+          digest=$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' push.log | tail -1)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'Cannot confirm registry digest'; exit 1; }
+          docker buildx imagetools inspect "$REPO@$digest" > /dev/null
+          echo "$REPO@$digest" > image-ref.txt
+          {
+            echo '### Published image'
+            echo "Tag: \`$IMAGE\`"
+            echo
+            echo "Helm image reference: \`$REPO@$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save release reference
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-ref-frontend-${{ github.run_attempt }}
+          path: image-ref.txt
+          retention-days: 30
+
+      - name: Clear registry login
+        if: always()
+        run: docker logout
