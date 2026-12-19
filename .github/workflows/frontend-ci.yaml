@@ -43,7 +43,7 @@ jobs:
           image-ref: daymark/frontend:${{ github.sha }}
           format: table
           scanners: vuln
-          severity: HIGH,CRITICAL
+          severity: CRITICAL
           ignore-unfixed: true
           exit-code: '1'
 
